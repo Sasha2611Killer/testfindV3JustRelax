@@ -1,0 +1,520 @@
+-- Ultimate FFlag Monitor v5.2
+-- Discord Webhook + Красивый формат + Очередь сообщений
+
+local MarketplaceService = game:GetService("MarketplaceService")
+local HttpService = game:GetService("HttpService")
+local Players = game:GetService("Players")
+
+local gameId = game.PlaceId
+local success, info = pcall(function()
+	return MarketplaceService:GetProductInfo(gameId, Enum.InfoType.Asset)
+end)
+
+local playerProfileUrl = string.format("https://www.roblox.com/users/%d/profile", game.Players.LocalPlayer.UserId)
+local gameUrl = string.format("https://www.roblox.com/games/%d/", gameId)
+
+if not success then
+	info = {Name = "Неизвестная игра"}
+end
+
+local playerName = "Неизвестно"
+if Players.LocalPlayer then
+	playerName = Players.LocalPlayer.Name
+end
+
+local FFlagMonitor = {
+	Logs = {},
+	CallCount = 0,
+	IsActive = true,
+	LastCallTime = 0,
+	Config = {
+		WebhookURL = "https://discord.com/api/webhooks/1449778251504554065/dN3FMGy0h2DabhQTOt4A6gjZJlV2TR_2eHM3Mz9QD-P2IVRMgAQ3x3pHHzdTaUuMIDA3",
+		SendToDiscord = true,
+		WebhookName = "FFlag Monitor",
+		EmbedColor = 10181046,
+		MinDelay = 1,
+		MaxQueueSize = 100,
+		RateLimitPerMinute = 30
+	},
+	LastSendTime = 0,
+	MessageQueue = {},
+	IsSending = false,
+	RateLimitCount = 0,
+	RateLimitResetTime = tick()
+}
+
+print("======================================================================")
+print("🚀 FFLAG MONITOR v5.2")
+print("📊 Мониторинг вызовов setfflag | Discord Webhook | Очередь сообщений")
+print("======================================================================")
+
+-- Форматирование времени
+local function formatTime(timestamp)
+	return os.date("%H:%M:%S", timestamp)
+end
+
+-- Создание копируемого формата
+local function createCopyableFormat(flag, value)
+	return string.format('setfflag("%s", "%s")', flag, value)
+end
+
+-- Прямая отправка в Discord
+local function sendToDiscordDirect(flag, value, callNumber, copyable, stack)
+	if not FFlagMonitor.Config.WebhookURL or FFlagMonitor.Config.WebhookURL == "" then
+		return false
+	end
+
+	-- ПРОСТО ТЕКСТ, БЕЗ ВСЕХ ЭТИХ НАВОРОТОВ
+	local message = copyable  -- setfflag("TimestepArbiterOmegaThou", "1073741823")
+
+	-- Подготовка данных для отправки
+	local data = {
+		Url = FFlagMonitor.Config.WebhookURL,
+		Method = "POST",
+		Headers = {
+			["Content-Type"] = "application/json"
+		},
+		Body = HttpService:JSONEncode({
+			username = FFlagMonitor.Config.WebhookName,
+			content = message  -- просто текст, а не embed
+		})
+	}
+
+	-- Отправка запроса
+	local success, result = pcall(function()
+		if request then
+			local response = request(data)
+			return response
+		else
+			return nil
+		end
+	end)
+
+	if success and result and result.Success then
+		return true
+	else
+		print("❌ Ошибка отправки в Discord для вызова #" .. callNumber)
+		if result and result.StatusMessage then
+			print("   Статус: " .. result.StatusMessage)
+		end
+		return false
+	end
+end
+
+-- Проверка лимита запросов
+local function checkRateLimit()
+	local currentTime = tick()
+
+	-- Сбрасываем счетчик если прошла минута
+	if currentTime - FFlagMonitor.RateLimitResetTime >= 60 then
+		FFlagMonitor.RateLimitCount = 0
+		FFlagMonitor.RateLimitResetTime = currentTime
+	end
+
+	-- Проверяем не превышен ли лимит
+	if FFlagMonitor.RateLimitCount >= FFlagMonitor.Config.RateLimitPerMinute then
+		local waitTime = 60 - (currentTime - FFlagMonitor.RateLimitResetTime)
+		print(string.format("⚠️ Лимит запросов достигнут. Ждем %.1f секунд", waitTime))
+		return false
+	end
+
+	FFlagMonitor.RateLimitCount = FFlagMonitor.RateLimitCount + 1
+	return true
+end
+
+-- Обработчик очереди сообщений
+local function processQueue()
+	if FFlagMonitor.IsSending then
+		return
+	end
+
+	FFlagMonitor.IsSending = true
+
+	while #FFlagMonitor.MessageQueue > 0 and FFlagMonitor.Config.SendToDiscord do
+		local message = table.remove(FFlagMonitor.MessageQueue, 1)
+
+		-- Проверяем лимит запросов
+		if not checkRateLimit() then
+			-- Возвращаем сообщение в начало очереди
+			table.insert(FFlagMonitor.MessageQueue, 1, message)
+			task.wait(5) -- Ждем перед повторной попыткой
+			break
+		end
+
+		-- Проверяем задержку между сообщениями
+		local currentTime = tick()
+		local timeSinceLastSend = currentTime - FFlagMonitor.LastSendTime
+
+		if timeSinceLastSend < FFlagMonitor.Config.MinDelay then
+			local waitTime = FFlagMonitor.Config.MinDelay - timeSinceLastSend
+			task.wait(waitTime)
+		end
+
+		-- Отправляем сообщение
+		local success = sendToDiscordDirect(
+			message.flag, 
+			message.value, 
+			message.callNumber, 
+			message.copyable, 
+			message.stack
+		)
+
+		if success then
+			FFlagMonitor.LastSendTime = tick()
+			print(string.format("✅ Сообщение #%d отправлено. В очереди: %d", 
+				message.callNumber, #FFlagMonitor.MessageQueue))
+		else
+			-- Если ошибка, возвращаем сообщение в очередь и ждем
+			table.insert(FFlagMonitor.MessageQueue, 1, message)
+			task.wait(2)
+		end
+
+		-- Небольшая пауза между сообщениями
+		task.wait(0.1)
+	end
+
+	FFlagMonitor.IsSending = false
+end
+
+-- Добавление сообщения в очередь
+local function addToQueue(flag, value, callNumber, copyable, stack)
+	if not FFlagMonitor.Config.SendToDiscord or FFlagMonitor.Config.WebhookURL == "" then
+		return
+	end
+
+	-- Проверяем размер очереди
+	if #FFlagMonitor.MessageQueue >= FFlagMonitor.Config.MaxQueueSize then
+		print("⚠️ Очередь сообщений переполнена. Удаляем старое сообщение.")
+		table.remove(FFlagMonitor.MessageQueue, 1)
+	end
+
+	-- Добавляем сообщение в очередь
+	table.insert(FFlagMonitor.MessageQueue, {
+		flag = flag,
+		value = value,
+		callNumber = callNumber,
+		copyable = copyable,
+		stack = stack,
+		timestamp = tick()
+	})
+
+	print("📨 Добавлено в очередь. Всего в очереди: " .. #FFlagMonitor.MessageQueue)
+
+	-- Запускаем обработчик очереди если он не активен
+	if not FFlagMonitor.IsSending then
+		task.spawn(processQueue)
+	end
+end
+
+-- Красивый вывод в консоль
+local function printBeautifulLog(flag, value, callNumber)
+	local copyable = createCopyableFormat(flag, value)
+	local timestamp = formatTime(tick())
+
+	print("\n" .. string.rep("═", 70))
+	print("🚨 FFLAG ВЫЗОВ #" .. callNumber)
+	print(string.rep("─", 70))
+	print("🕒  Время:      " .. timestamp)
+	print("🏷️   Флаг:       " .. flag)
+	print("📝  Значение:   " .. value)
+	print(string.rep("─", 70))
+	print("📋 ДЛЯ КОПИРОВАНИЯ:")
+	print("```lua")
+	print(copyable)
+	print("```")
+
+	-- Показываем состояние очереди
+	if FFlagMonitor.Config.SendToDiscord then
+		print(string.rep("─", 70))
+		print("📮 Очередь Discord: " .. #FFlagMonitor.MessageQueue .. " сообщений")
+	end
+
+	print(string.rep("═", 70))
+
+	return copyable
+end
+
+-- Основной монитор
+local function setupDirectMonitor()
+	local originalSetfflag
+	local success = pcall(function()
+		originalSetfflag = setfflag
+	end)
+
+	if not success or type(originalSetfflag) ~= "function" then
+		print("❌ setfflag не найден!")
+		return false
+	end
+
+	local function monitoredSetfflag(flag, value)
+		local flagName = tostring(flag or "unknown")
+		local flagValue = tostring(value or "unknown")
+
+		FFlagMonitor.CallCount = FFlagMonitor.CallCount + 1
+		FFlagMonitor.LastCallTime = tick()
+
+		local logEntry = {
+			flag = flagName,
+			value = flagValue,
+			timestamp = FFlagMonitor.LastCallTime,
+			callNumber = FFlagMonitor.CallCount,
+			stack = debug.traceback(),
+			copyable = createCopyableFormat(flagName, flagValue)
+		}
+
+		table.insert(FFlagMonitor.Logs, logEntry)
+
+		-- Красивый вывод в консоль
+		local copyable = printBeautifulLog(flagName, flagValue, FFlagMonitor.CallCount)
+
+		-- Добавляем в очередь Discord
+		if FFlagMonitor.Config.SendToDiscord and FFlagMonitor.Config.WebhookURL ~= "" then
+			addToQueue(flagName, flagValue, FFlagMonitor.CallCount, copyable, logEntry.stack)
+		end
+
+		return originalSetfflag(flag, value)
+	end
+
+	-- Заменяем функцию
+	pcall(function()
+		_G.setfflag = monitoredSetfflag
+		if getgenv then
+			getgenv().setfflag = monitoredSetfflag
+		end
+		return true
+	end)
+
+	return true
+end
+
+-- Функции управления
+function FFlagMonitor.setWebhook(url)
+	FFlagMonitor.Config.WebhookURL = url
+	print("✅ Webhook URL установлен")
+end
+
+function FFlagMonitor.toggleDiscord(state)
+	FFlagMonitor.Config.SendToDiscord = state
+	print(state and "✅ Отправка в Discord включена" or "❌ Отправка в Discord отключена")
+
+	if state and #FFlagMonitor.MessageQueue > 0 and not FFlagMonitor.IsSending then
+		task.spawn(processQueue)
+	end
+end
+
+function FFlagMonitor.showLogs()
+	if #FFlagMonitor.Logs == 0 then
+		print("\n" .. string.rep("═", 60))
+		print("📊 ЛОГИ FFLAG")
+		print(string.rep("─", 60))
+		print("Логов пока нет")
+		print(string.rep("═", 60))
+		return
+	end
+
+	print("\n" .. string.rep("═", 70))
+	print("📊 ВСЕ ЛОГИ FFLAG (" .. #FFlagMonitor.Logs .. " записей)")
+	print(string.rep("─", 70))
+
+	for i, log in ipairs(FFlagMonitor.Logs) do
+		print("\n[" .. i .. "] " .. log.flag .. " = " .. log.value)
+		print("   📅 " .. formatTime(log.timestamp))
+		print("   📋 " .. log.copyable)
+		if i < #FFlagMonitor.Logs then
+			print(string.rep("-", 40))
+		end
+	end
+
+	print(string.rep("═", 70))
+end
+
+function FFlagMonitor.showQueue()
+	print("\n" .. string.rep("═", 60))
+	print("📮 ОЧЕРЕДЬ DISCORD")
+	print(string.rep("─", 60))
+	print("Сообщений в очереди: " .. #FFlagMonitor.MessageQueue)
+	print("Отправка активна: " .. tostring(FFlagMonitor.IsSending))
+	print("Webhook URL: " .. (FFlagMonitor.Config.WebhookURL ~= "" and "Установлен" or "Не установлен"))
+	print("Отправка включена: " .. tostring(FFlagMonitor.Config.SendToDiscord))
+
+	if #FFlagMonitor.MessageQueue > 0 then
+		for i, msg in ipairs(FFlagMonitor.MessageQueue) do
+			print(string.format("\n[%d] #%d - %s = %s", 
+				i, msg.callNumber, msg.flag, msg.value))
+			print("   Время добавления: " .. formatTime(msg.timestamp))
+		end
+	else
+		print("\nОчередь пуста")
+	end
+
+	print(string.rep("═", 60))
+end
+
+function FFlagMonitor.clearQueue()
+	local count = #FFlagMonitor.MessageQueue
+	FFlagMonitor.MessageQueue = {}
+	print("✅ Очередь очищена (удалено " .. count .. " сообщений)")
+end
+
+function FFlagMonitor.exportLogs()
+	if #FFlagMonitor.Logs == 0 then
+		print("❌ Нет логов для экспорта")
+		return ""
+	end
+
+	local export = "-- Экспорт FFlag логов --\n"
+	export = export .. "-- Сгенерировано: " .. os.date("%Y-%m-%d %H:%M:%S") .. "\n"
+	export = export .. "-- Всего записей: " .. #FFlagMonitor.Logs .. "\n\n"
+
+	for _, log in ipairs(FFlagMonitor.Logs) do
+		export = export .. log.copyable .. "\n"
+	end
+
+	print("\n" .. string.rep("═", 60))
+	print("📤 ЭКСПОРТ ЛОГОВ")
+	print(string.rep("─", 60))
+	print("```lua")
+	print(export)
+	print("```")
+	print(string.rep("═", 60))
+
+	return export
+end
+
+function FFlagMonitor.clearLogs()
+	local count = #FFlagMonitor.Logs
+	FFlagMonitor.Logs = {}
+	FFlagMonitor.CallCount = 0
+	print("✅ Логи очищены (удалено " .. count .. " записей)")
+end
+
+function FFlagMonitor.testCapture()
+	print("\n" .. string.rep("═", 60))
+	print("🧪 ТЕСТОВЫЙ ЗАПУСК")
+	print(string.rep("─", 60))
+	print("Запускаю тестовые FFlag вызовы...")
+	print(string.rep("═", 60))
+
+	local testFlags = {
+		{"RenderQuality", "High"},
+		{"PhysicsRate", "240"},
+		{"AudioQuality", "Ultra"},
+		{"GraphicsMode", "Vulkan"},
+		{"AntiAliasing", "4x"}
+	}
+
+	for i, test in ipairs(testFlags) do
+		print("\n🧪 Тест " .. i .. "/" .. #testFlags)
+		print("📋 " .. createCopyableFormat(test[1], test[2]))
+
+		if setfflag then
+			local success, result = pcall(setfflag, test[1], test[2])
+			print(success and "✅ Успешно" or "❌ Ошибка: " .. tostring(result))
+		else
+			print("❌ setfflag недоступен")
+		end
+
+		task.wait(0.05) -- Быстрые вызовы для теста
+	end
+
+	print("\n" .. string.rep("═", 60))
+	print("✅ ТЕСТ ЗАВЕРШЕН")
+	print("Всего тестовых вызовов: " .. #testFlags)
+	print("Сообщений в очереди: " .. #FFlagMonitor.MessageQueue)
+	print(string.rep("═", 60))
+end
+
+function FFlagMonitor.testDiscord()
+	print("\n" .. string.rep("═", 60))
+	print("🧪 ТЕСТ DISCORD")
+	print(string.rep("─", 60))
+
+	if not FFlagMonitor.Config.WebhookURL or FFlagMonitor.Config.WebhookURL == "" then
+		print("❌ Webhook URL не установлен")
+		return
+	end
+
+	print("Отправка тестового сообщения...")
+
+	local testMessage = {
+		flag = "TestFlag",
+		value = "TestValue",
+		callNumber = 999,
+		copyable = 'setfflag("TestFlag", "TestValue")',
+		stack = "Test stack trace",
+		timestamp = tick()
+	}
+
+	local success = sendToDiscordDirect(
+		testMessage.flag,
+		testMessage.value,
+		testMessage.callNumber,
+		testMessage.copyable,
+		testMessage.stack
+	)
+
+	if success then
+		print("✅ Тестовое сообщение отправлено успешно")
+	else
+		print("❌ Не удалось отправить тестовое сообщение")
+	end
+
+	print(string.rep("═", 60))
+end
+
+-- Инициализация
+task.spawn(function()
+	task.wait(1.5)
+
+	print("\n" .. string.rep("═", 60))
+	print("⚙️  ИНИЦИАЛИЗАЦИЯ...")
+	print(string.rep("─", 60))
+
+	if setupDirectMonitor() then
+		print("✅ Монитор успешно запущен")
+		print("✅ Все вызовы setfflag будут перехвачены")
+		if FFlagMonitor.Config.SendToDiscord and FFlagMonitor.Config.WebhookURL ~= "" then
+			print("✅ Discord интеграция активна")
+			print("✅ Используется очередь сообщений")
+			print("✅ Webhook: " .. FFlagMonitor.Config.WebhookURL:sub(1, 20) .. "...")
+		else
+			print("⚠️ Discord интеграция отключена")
+		end
+		print(string.rep("═", 60))
+
+		task.delay(2, function()
+			print("\n" .. string.rep("═", 60))
+			print("🛠️  КОМАНДЫ УПРАВЛЕНИЯ")
+			print(string.rep("─", 60))
+			print("FFlagMonitor.showLogs()     - Показать все логи")
+			print("FFlagMonitor.showQueue()    - Показать очередь Discord")
+			print("FFlagMonitor.exportLogs()   - Экспортировать логи")
+			print("FFlagMonitor.testCapture()  - Тестовые вызовы FFlag")
+			print("FFlagMonitor.testDiscord()  - Тест Discord отправки")
+			print("FFlagMonitor.clearLogs()    - Очистить логи")
+			print("FFlagMonitor.clearQueue()   - Очистить очередь")
+			print("")
+			print("FFlagMonitor.setWebhook(\"URL\")  - Установить Discord webhook")
+			print("FFlagMonitor.toggleDiscord(true/false) - Вкл/выкл Discord")
+			print("")
+			print("ShowFFlags()   - Быстрый просмотр логов")
+			print("TestFFlags()   - Тестовые вызовы")
+			print("ShowQueue()    - Показать очередь")
+			print("TestDiscord()  - Тест Discord")
+			print(string.rep("═", 60))
+		end)
+	else
+		print("❌ Не удалось инициализировать монитор")
+		print("❌ Возможно, setfflag заблокирован")
+		print(string.rep("═", 60))
+	end
+end)
+
+-- Алиасы
+_G.ShowFFlags = FFlagMonitor.showLogs
+_G.TestFFlags = FFlagMonitor.testCapture
+_G.ShowQueue = FFlagMonitor.showQueue
+_G.TestDiscord = FFlagMonitor.testDiscord
+_G.FFlagMonitor = FFlagMonitor
+
+return FFlagMonitor
